@@ -2,7 +2,7 @@ defmodule Sippet.Router do
   @moduledoc false
 
   alias Sippet.{Message, Transactions, URI}
-  alias Sippet.Message.{RequestLine, StatusLine}
+  alias Sippet.Message.{RequestLine, StatusLine, Syntax}
 
   require Logger
 
@@ -89,7 +89,7 @@ defmodule Sippet.Router do
   defp maybe_send_400(sippet, raw, from, source_transport, reason) do
     {_protocol, address, port} = from
 
-    with [header | _] <- String.split(raw, ~r{\r?\n\r?\n}, parts: 2),
+    with [header | _] <- Syntax.split_header_body(raw),
          {:ok, %Message{start_line: %RequestLine{}} = request} <- Message.parse(header) do
       request = update_via(request, from)
       host = ip_to_string(address)
@@ -112,7 +112,7 @@ defmodule Sippet.Router do
   end
 
   defp parse_message(packet) do
-    case String.split(packet, ~r{\r?\n\r?\n}, parts: 2) do
+    case Syntax.split_header_body(packet) do
       [header, body] ->
         parse_message(header, body)
 

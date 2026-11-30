@@ -208,12 +208,10 @@ defmodule Sippet.Transports.TCP.Connection do
     end
   end
 
-  defp extract_content_length(header) do
-    case Regex.run(~r/(?:Content-Length|l)\s*:\s*(\d+)/i, header) do
-      [_, length] -> {:ok, String.to_integer(length)}
-      nil -> :error
-    end
-  end
+  # Only a header line named Content-Length or l is considered; text that
+  # merely ends in those names or appears in other header values (e.g.
+  # "To: tel:5551234") no longer matches, unlike the former unanchored regex.
+  defp extract_content_length(header), do: Sippet.Message.Syntax.content_length(header)
 
   defp deliver_message(header, body, %{sippet: sippet, peer: {ip, port}, transport_name: tname}) do
     message = header <> body

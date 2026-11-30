@@ -15,6 +15,7 @@ defmodule Sippet.Message do
   alias Sippet.URI, as: URI
   alias Sippet.Message.RequestLine, as: RequestLine
   alias Sippet.Message.StatusLine, as: StatusLine
+  alias Sippet.Message.Syntax
 
   defstruct start_line: nil,
             headers: %{},
@@ -209,6 +210,15 @@ defmodule Sippet.Message do
 
   """
   @spec to_protocol(String.t()) :: protocol
+  def to_protocol(string)
+
+  # Avoid String.upcase/1 for the usual lowercase and uppercase spellings.
+  for protocol <- known_protocols,
+      string <- Enum.uniq([String.downcase(protocol), protocol]) do
+    def to_protocol(unquote(string)),
+      do: unquote(protocol |> String.downcase() |> String.to_atom())
+  end
+
   def to_protocol(string), do: string_to_protocol(string |> String.upcase())
 
   @external_resource methods_path = Path.join([__DIR__, "..", "..", "c_src", "method_list.h"])
@@ -1265,7 +1275,7 @@ defmodule Sippet.Message do
   end
 
   defp get_body(binary_data) do
-    case String.split(binary_data, ~r{\r?\n\r?\n}, parts: 2) do
+    case Syntax.split_header_body(binary_data) do
       [_, body] -> body
       [_] -> nil
     end
@@ -1680,8 +1690,7 @@ defmodule Sippet.Message do
   # quote anything that is not a token or host (RFC 3261 gen-value).
   defp do_maybe_double_quote(name, value) do
     cond do
-      String.starts_with?(name, "+") or
-          not Regex.match?(~r/\A[A-Za-z0-9\-.!%*_+`'~:\[\]]+\z/, value) ->
+      String.starts_with?(name, "+") or not Syntax.token_or_host?(value) ->
         "\"" <> String.replace(value, "\"", "\\\"") <> "\""
 
       true ->
@@ -1693,7 +1702,7 @@ defmodule Sippet.Message do
   defp do_join(head, tail, joiner), do: [head, joiner | tail]
 
   defp upcase_atom_or_string(s),
-    do: if(is_atom(s), do: String.upcase(Atom.to_string(s)), else: s)
+    do: if(is_atom(s), do: Syntax.upcase_atom(s), else: s)
 
   # Parameters whose value is always a quoted-string (RFC 3261 section 25.1).
   @challenge_quoted ["realm", "domain", "nonce", "opaque", "qop"]
@@ -1707,7 +1716,10 @@ defmodule Sippet.Message do
   end
 
   defp do_auth_value(name, value, mode) do
-    if String.downcase(name) in auth_quoted(mode) or not token?(value) do
+    quoted = auth_quoted(mode)
+
+    # Parameter names are usually lowercase already, avoid String.downcase/1.
+    if name in quoted or String.downcase(name) in quoted or not Syntax.token?(value) do
       do_quoted_string(value)
     else
       value
@@ -1716,9 +1728,6 @@ defmodule Sippet.Message do
 
   defp auth_quoted(:challenge), do: @challenge_quoted
   defp auth_quoted(_), do: @credentials_quoted
-
-  # RFC 3261 section 25.1 token.
-  defp token?(value), do: Regex.match?(~r/\A[A-Za-z0-9\-.!%*_+`'~]+\z/, value)
 
   defp do_quoted_string(value),
     do: ["\"", value |> String.replace("\\", "\\\\") |> String.replace("\"", "\\\""), "\""]
