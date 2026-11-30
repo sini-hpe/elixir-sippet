@@ -1050,6 +1050,9 @@ defmodule Sippet.Transports.TCP do
 
   defp stringify_ip(ip), do: to_string(ip)
 
+  defp stringify_hostport(host, port) when is_tuple(host),
+    do: "#{stringify_ip(host)}:#{port}"
+
   defp stringify_hostport(host, port) do
     "#{host}:#{port}"
   end

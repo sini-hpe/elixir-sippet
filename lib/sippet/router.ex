@@ -136,9 +136,14 @@ defmodule Sippet.Router do
   defp ip_to_string(ip) when is_binary(ip), do: ip
   defp ip_to_string(ip) when is_tuple(ip), do: :inet.ntoa(ip) |> to_string()
 
+  # A target host is either text (name or literal) or an already parsed
+  # `:inet.ip_address()` tuple, which is used as is.
+  defp resolve_host(host, _family) when is_tuple(host), do: {:ok, host}
+  defp resolve_host(host, family), do: host |> String.to_charlist() |> :inet.getaddr(family)
+
   # Format a host/port pair for logging, bracketing IPv6 literals.
   defp stringify_hostport(host, port) do
-    host = to_string(host)
+    host = ip_to_string(host)
 
     if String.contains?(host, ":") do
       "[#{host}]:#{port}"
@@ -342,7 +347,7 @@ defmodule Sippet.Router do
   end
 
   defp send_udp_direct(socket, family, sippet, message, host, port, key, protocol \\ :udp) do
-    with {:ok, to_ip} <- host |> String.to_charlist() |> :inet.getaddr(family),
+    with {:ok, to_ip} <- resolve_host(host, family),
          iodata <- Message.to_iodata(message),
          :ok <- :gen_udp.send(socket, {to_ip, port}, iodata) do
       Logger.debug(fn ->
@@ -361,7 +366,7 @@ defmodule Sippet.Router do
       {:error, reason} ->
         Logger.log(
           send_error_level(reason),
-          "[#{sippet}] udp direct send failed to #{host}:#{port}/udp, #{inspect(key)}: #{inspect(reason)}"
+          "[#{sippet}] udp direct send failed to #{stringify_hostport(host, port)}/udp, #{inspect(key)}: #{inspect(reason)}"
         )
 
         if key != nil do
