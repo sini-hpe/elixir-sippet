@@ -1719,26 +1719,32 @@ defmodule Sippet.Message do
   defp do_auth_parameters(%{} = parameters, mode) do
     parameters
     |> Map.to_list()
-    |> Enum.map(fn {name, value} -> [name, "=", do_auth_value(name, value, mode)] end)
-    |> Enum.intersperse(",")
+    |> Enum.map_intersperse(",", fn {name, value} ->
+      [name, "=", do_auth_value(name, value, mode)]
+    end)
   end
 
   defp do_auth_value(name, value, mode) do
-    quoted = auth_quoted(mode)
-
-    # Parameter names are usually lowercase already, avoid String.downcase/1.
-    if name in quoted or String.downcase(name) in quoted or not Syntax.token?(value) do
+    if auth_quoted?(mode, name) or not Syntax.token?(value) do
       do_quoted_string(value)
     else
       value
     end
   end
 
-  defp auth_quoted(:challenge), do: @challenge_quoted
-  defp auth_quoted(_), do: @credentials_quoted
+  # Parameter names are usually lowercase already, so try them as they are
+  # first. Names are tokens (ASCII), hence the ASCII-only downcase.
+  defp auth_quoted?(mode, name),
+    do: auth_quoted_name?(mode, name) or auth_quoted_name?(mode, String.downcase(name, :ascii))
 
-  defp do_quoted_string(value),
-    do: ["\"", value |> String.replace("\\", "\\\\") |> String.replace("\"", "\\\""), "\""]
+  defp auth_quoted_name?(:challenge, name), do: name in @challenge_quoted
+  defp auth_quoted_name?(_mode, name), do: name in @credentials_quoted
+
+  defp do_quoted_string(value) do
+    if needs_escape?(value),
+      do: ["\"", value |> String.replace("\\", "\\\\") |> String.replace("\"", "\\\""), "\""],
+      else: ["\"", value, "\""]
+  end
 
   @doc """
   Checks whether a message is valid.
