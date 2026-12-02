@@ -17,6 +17,8 @@ defmodule Sippet.Message.SyntaxRegexReference do
 
   def upcase_atom(atom), do: String.upcase(Atom.to_string(atom))
 
+  def has_colon?(value), do: String.contains?(value, ":")
+
   def to_protocol(string) do
     string = String.upcase(string)
 
@@ -150,6 +152,18 @@ defmodule Sippet.Message.SyntaxTest do
       assert strings
              |> mismatches(&Syntax.token_or_host?/1, &Reference.token_or_host?/1)
              |> Enum.take(10) == []
+    end
+  end
+
+  describe "has_colon?/1" do
+    test "results are identical to String.contains?/2" do
+      :rand.seed(:exsss, {1, 2, 3})
+
+      inputs =
+        ["", ":", "a:", ":a", "2001:db8::1", "[::1]", "10.0.0.1", "example.com"] ++
+          random_strings(~c"a1.:[]", 12, 10_000)
+
+      assert mismatches(inputs, &Syntax.has_colon?/1, &Reference.has_colon?/1) == []
     end
   end
 

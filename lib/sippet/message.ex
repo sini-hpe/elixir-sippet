@@ -1579,7 +1579,7 @@ defmodule Sippet.Message do
   # and fuses into the address. Hostnames and IPv4 literals are left as-is.
   # The parser strips brackets from the host, so we re-add them here.
   defp format_sent_by_host(host) do
-    if String.contains?(host, ":") and not String.starts_with?(host, "[") do
+    if Syntax.has_colon?(host) and not String.starts_with?(host, "[") do
       ["[", host, "]"]
     else
       host

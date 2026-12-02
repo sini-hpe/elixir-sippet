@@ -64,6 +64,17 @@ defmodule Sippet.Message.Syntax do
   defp token_or_host_chars?(<<>>), do: true
   defp token_or_host_chars?(_), do: false
 
+  @doc """
+  Checks whether `value` contains a colon, such as an IPv6 literal host.
+
+  Same result as `String.contains?(value, ":")`, which compiles a search
+  pattern on every call.
+  """
+  @spec has_colon?(binary) :: boolean
+  def has_colon?(<<?:, _::binary>>), do: true
+  def has_colon?(<<_, rest::binary>>), do: has_colon?(rest)
+  def has_colon?(<<>>), do: false
+
   @known_atoms ~w(ack bye cancel info invite message notify options prack publish
                   refer register subscribe update udp tcp tls sctp ws wss)a
 
