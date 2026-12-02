@@ -8,6 +8,7 @@ defmodule Sippet.Transports.TCP.Connection do
   require Logger
 
   @default_idle_timeout 120_000
+  @default_hibernate_after 1_000
   @default_message_timeout 10_000
   @default_keepalive_interval 0
 
@@ -24,8 +25,12 @@ defmodule Sippet.Transports.TCP.Connection do
             keepalive_interval: @default_keepalive_interval,
             active_n: 100
 
+  # An idle connection hibernates, so the heap grown while copying in a sent
+  # message is released instead of being held until the idle timeout.
   def start_link(opts) do
-    GenServer.start_link(__MODULE__, opts)
+    GenServer.start_link(__MODULE__, opts,
+      hibernate_after: Keyword.get(opts, :hibernate_after, @default_hibernate_after)
+    )
   end
 
   @doc """
