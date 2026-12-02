@@ -1537,7 +1537,7 @@ defmodule Sippet.Message do
     [
       if(display_name == "", do: "", else: ["\"", display_name, "\" "]),
       "<",
-      URI.to_string(uri),
+      URI.to_iodata(uri),
       ">",
       do_parameters(parameters)
     ]

@@ -78,7 +78,7 @@ defmodule Sippet.Message.RequestLine do
   def to_iodata(%Sippet.Message.RequestLine{version: {major, minor},
       request_uri: uri, method: method}) do
     [if(is_atom(method), do: Sippet.Message.Syntax.upcase_atom(method), else: method),
-      " ", Sippet.URI.to_string(uri),
+      " ", Sippet.URI.to_iodata(uri),
       " SIP/", Integer.to_string(major), ".", Integer.to_string(minor)]
   end
 end
