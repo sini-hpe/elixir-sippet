@@ -1861,7 +1861,7 @@ defmodule Sippet.Message do
 
     case params do
       %{"tag" => value} ->
-        if String.length(value) > 0 do
+        if value != "" do
           :ok
         else
           {:error, "empty #{inspect(header)} tag"}
