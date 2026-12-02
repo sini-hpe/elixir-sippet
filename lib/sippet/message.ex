@@ -1688,15 +1688,23 @@ defmodule Sippet.Message do
 
   # RFC 3840 feature-tag values ("+..." params) are always quoted; otherwise
   # quote anything that is not a token or host (RFC 3261 gen-value).
-  defp do_maybe_double_quote(name, value) do
-    cond do
-      String.starts_with?(name, "+") or not Syntax.token_or_host?(value) ->
-        "\"" <> String.replace(value, "\"", "\\\"") <> "\""
+  defp do_maybe_double_quote("+" <> _, value), do: do_double_quote(value)
 
-      true ->
-        value
-    end
+  defp do_maybe_double_quote(_name, value) do
+    if Syntax.token_or_host?(value), do: value, else: do_double_quote(value)
   end
+
+  defp do_double_quote(value) do
+    if needs_escape?(value),
+      do: ["\"", String.replace(value, "\"", "\\\""), "\""],
+      else: ["\"", value, "\""]
+  end
+
+  # Cheaper than String.replace/3 when there is nothing to replace, which is
+  # the usual case.
+  defp needs_escape?(<<c, _::binary>>) when c in [?", ?\\], do: true
+  defp needs_escape?(<<_, rest::binary>>), do: needs_escape?(rest)
+  defp needs_escape?(<<>>), do: false
 
   defp do_join(head, [], _joiner), do: [head]
   defp do_join(head, tail, joiner), do: [head, joiner | tail]
