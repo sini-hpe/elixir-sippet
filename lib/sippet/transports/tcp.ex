@@ -14,6 +14,9 @@ defmodule Sippet.Transports.TCP do
   ## Options
 
     * `:idle_timeout` – per-connection idle timeout in ms (default 120 000)
+    * `:hibernate_after` – time in ms a connection process may stay idle before
+      it hibernates, compacting its heap to its live data; `:infinity`
+      disables (default 1 000)
     * `:message_timeout` – per-connection SIP header read timeout in ms (default 10 000)
     * `:connect_timeout` – outbound TCP connect timeout in ms (default 5 000)
     * `:max_connections` – maximum number of pooled connections (default 0 = unlimited)
@@ -66,6 +69,7 @@ defmodule Sippet.Transports.TCP do
   require Logger
 
   @default_idle_timeout 120_000
+  @default_hibernate_after 1_000
   @default_message_timeout 10_000
   @default_connect_timeout 5_000
   @default_max_connections 0
@@ -87,6 +91,7 @@ defmodule Sippet.Transports.TCP do
             connections: %{},
             monitors: %{},
             idle_timeout: @default_idle_timeout,
+            hibernate_after: @default_hibernate_after,
             message_timeout: @default_message_timeout,
             connect_timeout: @default_connect_timeout,
             max_connections: @default_max_connections,
@@ -159,6 +164,7 @@ defmodule Sippet.Transports.TCP do
       end
 
     idle_timeout = Keyword.get(options, :idle_timeout, @default_idle_timeout)
+    hibernate_after = Keyword.get(options, :hibernate_after, @default_hibernate_after)
     message_timeout = Keyword.get(options, :message_timeout, @default_message_timeout)
     connect_timeout = Keyword.get(options, :connect_timeout, @default_connect_timeout)
     max_connections = Keyword.get(options, :max_connections, @default_max_connections)
@@ -229,6 +235,7 @@ defmodule Sippet.Transports.TCP do
 
     tcp_opts = %{
       idle_timeout: idle_timeout,
+      hibernate_after: hibernate_after,
       message_timeout: message_timeout,
       connect_timeout: connect_timeout,
       max_connections: max_connections,
@@ -300,6 +307,7 @@ defmodule Sippet.Transports.TCP do
       sippet: name,
       transport_name: transport_name,
       idle_timeout: tcp_opts.idle_timeout,
+      hibernate_after: Map.get(tcp_opts, :hibernate_after, @default_hibernate_after),
       message_timeout: tcp_opts.message_timeout,
       connect_timeout: tcp_opts.connect_timeout,
       max_connections: tcp_opts.max_connections,
@@ -362,6 +370,7 @@ defmodule Sippet.Transports.TCP do
           sippet: name,
           transport_name: transport_name,
           idle_timeout: tcp_opts.idle_timeout,
+          hibernate_after: Map.get(tcp_opts, :hibernate_after, @default_hibernate_after),
           message_timeout: tcp_opts.message_timeout,
           connect_timeout: tcp_opts.connect_timeout,
           max_connections: tcp_opts.max_connections,
@@ -901,6 +910,7 @@ defmodule Sippet.Transports.TCP do
         transport_name: state.transport_name,
         peer: peer,
         idle_timeout: state.idle_timeout,
+        hibernate_after: state.hibernate_after,
         message_timeout: state.message_timeout,
         keepalive_interval: keepalive_interval
       )
@@ -1049,6 +1059,9 @@ defmodule Sippet.Transports.TCP do
   end
 
   defp stringify_ip(ip), do: to_string(ip)
+
+  defp stringify_hostport(host, port) when is_tuple(host),
+    do: "#{stringify_ip(host)}:#{port}"
 
   defp stringify_hostport(host, port) do
     "#{host}:#{port}"

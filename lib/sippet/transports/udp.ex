@@ -215,6 +215,8 @@ defmodule Sippet.Transports.UDP do
     :gen_udp.close(socket)
   end
 
+  defp resolve_name(host, _family) when is_tuple(host), do: {:ok, host}
+
   defp resolve_name(host, family) do
     host
     |> String.to_charlist()
@@ -237,6 +239,9 @@ defmodule Sippet.Transports.UDP do
     |> :inet_parse.ntoa()
     |> to_string()
   end
+
+  defp stringify_hostport(host, port) when is_tuple(host),
+    do: stringify_hostport(stringify_ip(host), port)
 
   defp stringify_hostport(host, port) do
     "#{host}:#{port}"
