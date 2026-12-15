@@ -52,11 +52,7 @@ defmodule Sippet.Transactions.Client.Invite do
           ack
       end
 
-    if request |> Message.has_header?(:route) do
-      ack |> Message.put_header(:route, request.headers.route)
-    else
-      ack
-    end
+    %{ack | target: request.target}
   end
 
   def calling(:enter, _old_state, %State{request: request} = data) do
@@ -72,7 +68,8 @@ defmodule Sippet.Transactions.Client.Invite do
         [{:state_timeout, timer_a, {timer_a, timer_a}}]
       end
 
-    {:keep_state_and_data, actions}
+    data = put_in(data.extras[:started_at], System.monotonic_time(:millisecond))
+    {:keep_state, data, actions}
   end
 
   def calling(:state_timeout, {_past_wait, passed_time} = time_event, data) do
@@ -97,6 +94,26 @@ defmodule Sippet.Transactions.Client.Invite do
 
       _ ->
         {:next_state, :completed, put_in(data.extras[:last_response], response)}
+    end
+  end
+
+  def calling(:cast, {:error, {:tcp_connect_failed, :eaddrnotavail}}, data) do
+    case Message.to_udp_fallback(data.request) do
+      nil ->
+        shutdown(:eaddrnotavail, data)
+
+      request ->
+        Logger.warning(
+          "SIP UDP fallback #{inspect(data.key)} after TCP connect failed: :eaddrnotavail"
+        )
+
+        data = %{data | request: request}
+        send_request(request, data)
+        timer_a = timer(data, :timer_a, @default_timer_a)
+        elapsed = System.monotonic_time(:millisecond) - data.extras.started_at
+        remaining = max(timer(data, :timer_b, @default_timer_b) - elapsed, 0)
+        wait = min(timer_a, remaining)
+        {:keep_state, data, [{:state_timeout, wait, {timer_a, elapsed + wait}}]}
     end
   end
 

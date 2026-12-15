@@ -14,6 +14,8 @@ defmodule Sippet.Transports.TCP do
   ## Options
 
     * `:idle_timeout` – per-connection idle timeout in ms (default 120 000)
+    * `:abortive_tcp_close` – close idle connections with RST rather than FIN
+      to avoid local TIME_WAIT (default false); may discard outstanding data
     * `:hibernate_after` – time in ms a connection process may stay idle before
       it hibernates, compacting its heap to its live data; `:infinity`
       disables (default 1 000)
@@ -91,6 +93,7 @@ defmodule Sippet.Transports.TCP do
             connections: %{},
             monitors: %{},
             idle_timeout: @default_idle_timeout,
+            abortive_tcp_close: false,
             hibernate_after: @default_hibernate_after,
             message_timeout: @default_message_timeout,
             connect_timeout: @default_connect_timeout,
@@ -235,6 +238,7 @@ defmodule Sippet.Transports.TCP do
 
     tcp_opts = %{
       idle_timeout: idle_timeout,
+      abortive_tcp_close: Keyword.get(options, :abortive_tcp_close, false),
       hibernate_after: hibernate_after,
       message_timeout: message_timeout,
       connect_timeout: connect_timeout,
@@ -307,6 +311,7 @@ defmodule Sippet.Transports.TCP do
       sippet: name,
       transport_name: transport_name,
       idle_timeout: tcp_opts.idle_timeout,
+      abortive_tcp_close: tcp_opts.abortive_tcp_close,
       hibernate_after: Map.get(tcp_opts, :hibernate_after, @default_hibernate_after),
       message_timeout: tcp_opts.message_timeout,
       connect_timeout: tcp_opts.connect_timeout,
@@ -370,6 +375,7 @@ defmodule Sippet.Transports.TCP do
           sippet: name,
           transport_name: transport_name,
           idle_timeout: tcp_opts.idle_timeout,
+          abortive_tcp_close: tcp_opts.abortive_tcp_close,
           hibernate_after: Map.get(tcp_opts, :hibernate_after, @default_hibernate_after),
           message_timeout: tcp_opts.message_timeout,
           connect_timeout: tcp_opts.connect_timeout,
@@ -787,8 +793,13 @@ defmodule Sippet.Transports.TCP do
   end
 
   defp fail_queued(state, items, reason) do
-    Enum.each(items, fn {_message, host, port, key} ->
-      log_result(state, {:error, reason}, {host, port}, key)
+    Enum.each(items, fn {message, host, port, key} ->
+      error =
+        if reason == :eaddrnotavail and message.udp_fallback != nil,
+          do: {:tcp_connect_failed, reason},
+          else: reason
+
+      log_result(state, {:error, error}, {host, port}, key)
     end)
 
     state
@@ -910,6 +921,7 @@ defmodule Sippet.Transports.TCP do
         transport_name: state.transport_name,
         peer: peer,
         idle_timeout: state.idle_timeout,
+        abortive_tcp_close: state.abortive_tcp_close,
         hibernate_after: state.hibernate_after,
         message_timeout: state.message_timeout,
         keepalive_interval: keepalive_interval

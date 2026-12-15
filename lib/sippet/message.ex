@@ -23,7 +23,8 @@ defmodule Sippet.Message do
             target: nil,
             source: nil,
             source_peer: nil,
-            fallback_target: nil
+            fallback_target: nil,
+            udp_fallback: nil
 
   @type uri :: URI.t()
 
@@ -154,8 +155,22 @@ defmodule Sippet.Message do
                 transport :: atom,
                 host :: binary,
                 dport :: integer
-              }
+              },
+          udp_fallback:
+            nil | {{atom(), :inet.ip_address() | binary(), :inet.port_number()}, via_value()}
         }
+
+  @doc false
+  def to_udp_fallback(
+        %__MODULE__{
+          udp_fallback: {target, via},
+          headers: %{via: [_ | rest]} = headers
+        } = request
+      ) do
+    %{request | target: target, headers: %{headers | via: [via | rest]}, udp_fallback: nil}
+  end
+
+  def to_udp_fallback(%__MODULE__{}), do: nil
 
   @type request :: %__MODULE__{
           start_line: RequestLine.t()
