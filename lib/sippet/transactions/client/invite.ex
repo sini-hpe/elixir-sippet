@@ -17,6 +17,16 @@ defmodule Sippet.Transactions.Client.Invite do
   defp retry({past_wait, passed_time}, %State{request: request} = data) do
     send_request(request, data)
     new_delay = past_wait * 2
+
+    {new_delay, passed_time} =
+      if data.extras[:udp_fallback] do
+        elapsed = System.monotonic_time(:millisecond) - data.extras.started_at
+        remaining = max(timer(data, :timer_b, @default_timer_b) - elapsed, 0)
+        {min(new_delay, remaining), elapsed}
+      else
+        {new_delay, passed_time}
+      end
+
     {:keep_state_and_data, [{:state_timeout, new_delay, {new_delay, passed_time + new_delay}}]}
   end
 
@@ -107,7 +117,7 @@ defmodule Sippet.Transactions.Client.Invite do
           "SIP UDP fallback #{inspect(data.key)} after TCP connect failed: :eaddrnotavail"
         )
 
-        data = %{data | request: request}
+        data = %{data | request: request, extras: Map.put(data.extras, :udp_fallback, true)}
         send_request(request, data)
         timer_a = timer(data, :timer_a, @default_timer_a)
         elapsed = System.monotonic_time(:millisecond) - data.extras.started_at
