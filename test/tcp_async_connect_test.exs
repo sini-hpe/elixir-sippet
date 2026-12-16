@@ -197,6 +197,24 @@ defmodule Sippet.Transports.TCP.AsyncConnectTest do
       assert_receive {:connect_called, :async_c, ^port, _}
     end
 
+    test "EADDRNOTAVAIL is tagged as pre-send only for fallback-eligible requests", %{
+      sippet: sippet
+    } do
+      tcp =
+        start_tcp(sippet, :async_udp_fallback,
+          connect_fun: fn _, _, _, _ -> {:error, :eaddrnotavail} end
+        )
+
+      request = request(6800)
+      fallback = {{:protected_udp, {127, 0, 0, 1}, 6800}, hd(request.headers.via)}
+      eligible = %{request | udp_fallback: fallback}
+      GenServer.cast(tcp, {:send_message, eligible, {127, 0, 0, 1}, 6800, :eligible})
+      assert_receive {:transport_error, :eligible, {:tcp_connect_failed, :eaddrnotavail}}
+
+      GenServer.cast(tcp, {:send_message, request, {127, 0, 0, 1}, 6800, :ordinary})
+      assert_receive {:transport_error, :ordinary, :eaddrnotavail}
+    end
+
     test "the per-peer queue is bounded", %{sippet: sippet} do
       {_server, port} = listen()
       tcp = start_tcp(sippet, :async_d, held: [port], connect_queue_size: 2)

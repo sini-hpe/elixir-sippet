@@ -99,6 +99,24 @@ defmodule Sippet.Transactions.Client.NonInvite do
     end
   end
 
+  def trying(:cast, {:error, {:tcp_connect_failed, :eaddrnotavail}}, data) do
+    case Sippet.Message.to_udp_fallback(data.request) do
+      nil ->
+        shutdown(:eaddrnotavail, data)
+
+      request ->
+        Logger.warning(
+          "SIP UDP fallback #{inspect(data.key)} after TCP connect failed: :eaddrnotavail"
+        )
+
+        data = %{data | request: request}
+        send_request(request, data)
+        timer_e = timer(data, :timer_e, @default_timer_e)
+        extras = put(data.extras, :retry_timer, send_after(self(), timer_e, timer_e))
+        {:keep_state, %{data | extras: extras}}
+    end
+  end
+
   def trying(:cast, {:error, reason}, data),
     do: shutdown(reason, data)
 

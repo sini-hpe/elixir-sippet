@@ -21,6 +21,7 @@ defmodule Sippet.Transports.TCP.Connection do
             timer: nil,
             keepalive_timer: nil,
             idle_timeout: @default_idle_timeout,
+            abortive_tcp_close: false,
             message_timeout: @default_message_timeout,
             keepalive_interval: @default_keepalive_interval,
             active_n: 100
@@ -71,6 +72,7 @@ defmodule Sippet.Transports.TCP.Connection do
       transport_name: Keyword.fetch!(opts, :transport_name),
       peer: Keyword.fetch!(opts, :peer),
       idle_timeout: Keyword.get(opts, :idle_timeout, @default_idle_timeout),
+      abortive_tcp_close: Keyword.get(opts, :abortive_tcp_close, false),
       message_timeout: Keyword.get(opts, :message_timeout, @default_message_timeout),
       keepalive_interval: Keyword.get(opts, :keepalive_interval, @default_keepalive_interval)
     }
@@ -89,7 +91,15 @@ defmodule Sippet.Transports.TCP.Connection do
     # even if the peer is unreachable. terminate/2 performs the actual close.
     {ip, port} = state.peer
     Logger.debug("TCP connection to #{stringify(ip, port)} force-closed (RST)")
-    _ = :inet.setopts(state.socket, [{:linger, {true, 0}}])
+
+    case :inet.setopts(state.socket, [{:linger, {true, 0}}]) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.error("TCP abortive close failed for #{stringify(ip, port)}: #{inspect(reason)}")
+    end
+
     {:stop, :normal, state}
   end
 
@@ -126,7 +136,12 @@ defmodule Sippet.Transports.TCP.Connection do
   def handle_info(:idle_timeout, state) do
     {ip, port} = state.peer
     Logger.debug("TCP connection to #{stringify(ip, port)} idle timeout")
-    {:stop, :normal, state}
+
+    if state.abortive_tcp_close do
+      handle_cast(:force_close, state)
+    else
+      {:stop, :normal, state}
+    end
   end
 
   def handle_info(:message_timeout, state) do
