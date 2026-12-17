@@ -891,15 +891,8 @@ defmodule Sippet.Transports.TCP do
   defp connection_options(%{protocol: :tcp} = state, _server_name), do: connect_opts(state)
 
   defp connection_options(%{protocol: :tls} = state, server_name) do
-    server_name_options =
-      if is_binary(server_name) and server_name != "" do
-        [{:server_name_indication, String.to_charlist(server_name)}]
-      else
-        [{:server_name_indication, :disable}]
-      end
-
     state.tls_client_options ++
-      server_name_options ++
+      server_name_options(server_name) ++
       [
         :binary,
         {:active, false},
@@ -910,6 +903,20 @@ defmodule Sippet.Transports.TCP do
       SocketPolicy.bind_to_device_opts(state.dev) ++
       SocketPolicy.dscp_opts(state.dscp)
   end
+
+  # Never pass `server_name_indication: :disable`: OTP then skips the peer
+  # identity check. Without the option, OTP verifies the connected IP address
+  # against the certificate, which is the right check for IP-literal targets.
+  defp server_name_options(server_name) when is_binary(server_name) and server_name != "" do
+    name = String.to_charlist(server_name)
+
+    case :inet.parse_address(name) do
+      {:ok, _ip} -> []
+      {:error, _} -> [{:server_name_indication, name}]
+    end
+  end
+
+  defp server_name_options(_server_name), do: []
 
   defp connect(%{protocol: :tls}, _connect_fun, ip, port, opts, timeout),
     do: :ssl.connect(ip, port, opts, timeout)

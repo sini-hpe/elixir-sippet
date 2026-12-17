@@ -229,4 +229,28 @@ defmodule Sippet.Transports.TLSTest do
     refute_receive {:received, _raw, _from, _transport}, 100
     assert Sippet.Transports.TCP.connection_count(client) == 1
   end
+
+  test "an IP-literal peer is verified against the certificate IP addresses", %{
+    sippet: sippet,
+    certfile: certfile,
+    keyfile: keyfile,
+    ca_certfile: ca_certfile
+  } do
+    port = free_port()
+    start_server(sippet, port, certfile, keyfile)
+    client = start_client(sippet, ca_certfile)
+
+    for server_name <- [nil, "127.0.0.1"] do
+      :ok =
+        GenServer.call(
+          client,
+          {:send_message, request(server_name), "127.0.0.1", port, {:ip_literal, server_name}}
+        )
+
+      assert_receive {:transport_error, {:ip_literal, ^server_name}, _reason}, 3_000
+    end
+
+    refute_receive {:received, _raw, _from, _transport}, 100
+    assert Sippet.Transports.TCP.connection_count(client) == 0
+  end
 end
