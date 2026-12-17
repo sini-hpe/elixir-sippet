@@ -88,6 +88,7 @@ defmodule Sippet.Transports.TCP do
             local_ip: nil,
             local_port: nil,
             family: :inet,
+            protocol: :tcp,
             sippet: nil,
             transport_name: nil,
             connections: %{},
@@ -109,6 +110,8 @@ defmodule Sippet.Transports.TCP do
             connect_queue_size: @default_connect_queue_size,
             max_pending_connects: @default_max_pending_connects,
             connect_fun: &:gen_tcp.connect/4,
+            tls_server_options: [],
+            tls_client_options: [],
             # Outbound connects in progress: %{peer => %{pid, ref, queue, size}}
             # (queue in reverse order) and their monitors %{ref => peer}.
             connecting: %{},
@@ -118,6 +121,12 @@ defmodule Sippet.Transports.TCP do
   Starts the TCP transport.
   """
   def start_link(options) when is_list(options) do
+    protocol = Keyword.get(options, :protocol, :tcp)
+
+    unless protocol in [:tcp, :tls] do
+      raise ArgumentError, "expected :protocol to be :tcp or :tls, got: #{inspect(protocol)}"
+    end
+
     name =
       case Keyword.fetch(options, :name) do
         {:ok, name} when is_atom(name) ->
@@ -140,7 +149,7 @@ defmodule Sippet.Transports.TCP do
                 "expected :port to be an integer between 1 and 65535, got: #{inspect(other)}"
 
         :error ->
-          5060
+          if(protocol == :tls, do: 5061, else: 5060)
       end
 
     {address, family} =
@@ -196,6 +205,8 @@ defmodule Sippet.Transports.TCP do
 
     # Test hook: replaces :gen_tcp.connect/4 (same arity and return values).
     connect_fun = Keyword.get(options, :connect_fun, &:gen_tcp.connect/4)
+    tls_server_options = Keyword.get(options, :tls_server_options, [])
+    tls_client_options = Keyword.get(options, :tls_client_options, [])
 
     dev =
       case Keyword.fetch(options, :dev) do
@@ -256,7 +267,11 @@ defmodule Sippet.Transports.TCP do
       connect_fun: connect_fun
     }
 
-    GenServer.start_link(__MODULE__, {name, ip, port, family, transport_name, tcp_opts})
+    GenServer.start_link(
+      __MODULE__,
+      {name, ip, port, family, transport_name, tcp_opts, protocol, tls_server_options,
+       tls_client_options}
+    )
   end
 
   @doc """
@@ -282,11 +297,34 @@ defmodule Sippet.Transports.TCP do
   end
 
   @impl true
-  def init({name, ip, port, family, transport_name, tcp_opts}) do
+  def init(
+        {name, ip, port, family, transport_name, tcp_opts, protocol, tls_server_options,
+         tls_client_options}
+      ) do
     if Map.get(tcp_opts, :egress_only, false) do
-      init_egress_only(name, ip, port, family, transport_name, tcp_opts)
+      init_egress_only(
+        name,
+        ip,
+        port,
+        family,
+        transport_name,
+        tcp_opts,
+        protocol,
+        tls_server_options,
+        tls_client_options
+      )
     else
-      init_listening(name, ip, port, family, transport_name, tcp_opts)
+      init_listening(
+        name,
+        ip,
+        port,
+        family,
+        transport_name,
+        tcp_opts,
+        protocol,
+        tls_server_options,
+        tls_client_options
+      )
     end
   end
 
@@ -295,12 +333,22 @@ defmodule Sippet.Transports.TCP do
   # connections still bind the local address:port via connect/3's
   # local_bind_opts, so P-CSCF-initiated flows and their return traffic
   # (responses + in-dialog requests) work normally.
-  defp init_egress_only(name, ip, port, family, transport_name, tcp_opts) do
-    Sippet.register_transport(name, transport_name, :tcp, true)
+  defp init_egress_only(
+         name,
+         ip,
+         port,
+         family,
+         transport_name,
+         tcp_opts,
+         protocol,
+         tls_server_options,
+         tls_client_options
+       ) do
+    Sippet.register_transport(name, transport_name, protocol, true)
 
     Logger.debug(
       "#{inspect(self())} started egress-only transport " <>
-        "#{stringify_ip(ip)}:#{port}/tcp (#{transport_name}) — inbound connections refused"
+        "#{stringify_ip(ip)}:#{port}/#{protocol} (#{transport_name}) — inbound connections refused"
     )
 
     state = %__MODULE__{
@@ -308,6 +356,7 @@ defmodule Sippet.Transports.TCP do
       local_ip: ip,
       local_port: port,
       family: family,
+      protocol: protocol,
       sippet: name,
       transport_name: transport_name,
       idle_timeout: tcp_opts.idle_timeout,
@@ -326,14 +375,26 @@ defmodule Sippet.Transports.TCP do
       send_timeout: tcp_opts.send_timeout,
       connect_queue_size: tcp_opts.connect_queue_size,
       max_pending_connects: tcp_opts.max_pending_connects,
-      connect_fun: tcp_opts.connect_fun
+      connect_fun: tcp_opts.connect_fun,
+      tls_server_options: tls_server_options,
+      tls_client_options: tls_client_options
     }
 
     schedule_sweep()
     {:ok, state}
   end
 
-  defp init_listening(name, ip, port, family, transport_name, tcp_opts) do
+  defp init_listening(
+         name,
+         ip,
+         port,
+         family,
+         transport_name,
+         tcp_opts,
+         protocol,
+         tls_server_options,
+         tls_client_options
+       ) do
     # Bind the listening socket synchronously so that start_link only returns
     # {:ok, pid} once the socket is actually bound and the acceptor is running.
     # A bind failure (bad port, address in use, bad device) fails the start
@@ -350,9 +411,16 @@ defmodule Sippet.Transports.TCP do
       ] ++
         listen_reuseport_opts(tcp_opts.security_protected) ++
         SocketPolicy.bind_to_device_opts(tcp_opts.dev) ++
-        SocketPolicy.dscp_opts(tcp_opts.dscp)
+        SocketPolicy.dscp_opts(tcp_opts.dscp) ++
+        if(protocol == :tls, do: tls_server_options, else: [])
 
-    case :gen_tcp.listen(port, listen_opts) do
+    listen_result =
+      case protocol do
+        :tcp -> :gen_tcp.listen(port, listen_opts)
+        :tls -> :ssl.listen(port, listen_opts)
+      end
+
+    case listen_result do
       {:ok, listen_socket} ->
         if tcp_opts.security_protected do
           SocketPolicy.apply_xfrm_policy(listen_socket, family, :tcp)
@@ -360,11 +428,11 @@ defmodule Sippet.Transports.TCP do
 
         # Register only after the socket is bound, so the router never routes
         # to a transport whose socket is not ready.
-        Sippet.register_transport(name, transport_name, :tcp, true)
+        Sippet.register_transport(name, transport_name, protocol, true)
 
         Logger.debug(
           "#{inspect(self())} started transport " <>
-            "#{stringify_ip(ip)}:#{port}/tcp (#{transport_name})"
+            "#{stringify_ip(ip)}:#{port}/#{protocol} (#{transport_name})"
         )
 
         state = %__MODULE__{
@@ -372,6 +440,7 @@ defmodule Sippet.Transports.TCP do
           local_ip: ip,
           local_port: port,
           family: family,
+          protocol: protocol,
           sippet: name,
           transport_name: transport_name,
           idle_timeout: tcp_opts.idle_timeout,
@@ -390,11 +459,13 @@ defmodule Sippet.Transports.TCP do
           send_timeout: tcp_opts.send_timeout,
           connect_queue_size: tcp_opts.connect_queue_size,
           max_pending_connects: tcp_opts.max_pending_connects,
-          connect_fun: tcp_opts.connect_fun
+          connect_fun: tcp_opts.connect_fun,
+          tls_server_options: tls_server_options,
+          tls_client_options: tls_client_options
         }
 
         # Start the acceptor loop in a linked process
-        start_acceptor(listen_socket)
+        start_acceptor(listen_socket, protocol)
 
         # Start periodic stale connection sweep
         schedule_sweep()
@@ -403,7 +474,7 @@ defmodule Sippet.Transports.TCP do
 
       {:error, reason} ->
         Logger.error(
-          "#{inspect(self())} failed to bind #{stringify_ip(ip)}:#{port}/tcp " <>
+          "#{inspect(self())} failed to bind #{stringify_ip(ip)}:#{port}/#{protocol} " <>
             "(#{transport_name}): #{inspect(reason)}"
         )
 
@@ -414,7 +485,7 @@ defmodule Sippet.Transports.TCP do
   # -- Incoming connections --
 
   @impl true
-  def handle_info({:tcp_accepted, client_socket}, state) do
+  def handle_info({:tcp_accepted, client_socket}, %{protocol: :tcp} = state) do
     case :inet.peername(client_socket) do
       {:ok, {peer_ip, peer_port}} ->
         if pool_full?(state) do
@@ -423,8 +494,8 @@ defmodule Sippet.Transports.TCP do
               "(#{total_connections(state.connections)}), rejecting #{stringify_ip(peer_ip)}:#{peer_port}"
           )
 
-          :gen_tcp.close(client_socket)
-          emit_tcp_closed(state, "max_connections")
+          close_socket(:tcp, client_socket)
+          emit_connection_closed(state, "max_connections")
           {:noreply, state}
         else
           {:ok, _pid, new_state} =
@@ -435,9 +506,43 @@ defmodule Sippet.Transports.TCP do
 
       {:error, reason} ->
         Logger.warning("TCP transport: failed to get peer name: #{inspect(reason)}")
-        :gen_tcp.close(client_socket)
+        close_socket(:tcp, client_socket)
         {:noreply, state}
     end
+  end
+
+  def handle_info({:tls_accepted, client_socket}, %{protocol: :tls} = state) do
+    case :ssl.peername(client_socket) do
+      {:ok, {peer_ip, peer_port}} ->
+        if pool_full?(state) do
+          Logger.warning(
+            "[#{state.sippet}][#{transport_label(state)}] TLS max_connections reached " <>
+              "(#{total_connections(state.connections)}), rejecting #{stringify_ip(peer_ip)}:#{peer_port}"
+          )
+
+          close_socket(:tls, client_socket)
+          emit_connection_closed(state, "max_connections")
+          {:noreply, state}
+        else
+          {:ok, _pid, new_state} =
+            start_connection(state, client_socket, {peer_ip, peer_port}, :inbound)
+
+          {:noreply, new_state}
+        end
+
+      {:error, reason} ->
+        Logger.warning("TLS transport: failed to get peer name: #{inspect(reason)}")
+        close_socket(:tls, client_socket)
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:tls_handshake_error, reason}, state) do
+    Logger.debug(
+      "[#{state.sippet}][#{transport_label(state)}] TLS handshake failed: #{inspect(reason)}"
+    )
+
+    {:noreply, state}
   end
 
   def handle_info({:tcp_connect_result, connector, peer, result}, state) do
@@ -450,6 +555,7 @@ defmodule Sippet.Transports.TCP do
         case result do
           {:ok, socket} ->
             {:ok, conn_pid, state} = start_connection(state, socket, peer, :outbound)
+
             {:noreply, flush_queued(state, conn_pid, items)}
 
           {:error, reason} ->
@@ -459,7 +565,7 @@ defmodule Sippet.Transports.TCP do
       _ ->
         # Not the connect we are waiting for (should not happen): do not leak
         # the socket.
-        with {:ok, socket} <- result, do: :gen_tcp.close(socket)
+        with {:ok, socket} <- result, do: close_socket(state.protocol, socket)
         {:noreply, state}
     end
   end
@@ -472,7 +578,7 @@ defmodule Sippet.Transports.TCP do
     state = drop_connecting(state, peer, ref)
 
     Logger.error(
-      "[#{state.sippet}][#{transport_label(state)}] TCP connect to " <>
+      "[#{state.sippet}][#{transport_label(state)}] #{String.upcase(to_string(state.protocol))} connect to " <>
         "#{stringify_peer(peer)} crashed: #{inspect(reason)}"
     )
 
@@ -485,7 +591,7 @@ defmodule Sippet.Transports.TCP do
         {:noreply, state}
 
       {{peer, pid}, monitors} ->
-        emit_tcp_closed(state, "normal")
+        emit_connection_closed(state, "normal")
 
         {:noreply,
          %{state | connections: drop_conn(state.connections, peer, pid), monitors: monitors}}
@@ -509,7 +615,9 @@ defmodule Sippet.Transports.TCP do
 
   def handle_cast({:close_peers, matcher}, state) do
     closed =
-      for {peer, pids} <- state.connections, peer_matches?(peer, matcher), pid <- pids do
+      for {peer, pids} <- state.connections,
+          peer_matches?(physical_peer(peer), matcher),
+          pid <- pids do
         Connection.force_close(pid)
         1
       end
@@ -548,11 +656,12 @@ defmodule Sippet.Transports.TCP do
   def terminate(reason, %{listen_socket: listen_socket, connections: connections} = state)
       when listen_socket != nil do
     Logger.debug(
-      "stopping tcp transport, reason: #{inspect(reason)}, draining #{total_connections(connections)} connections"
+      "stopping #{state.protocol} transport, reason: #{inspect(reason)}, " <>
+        "draining #{total_connections(connections)} connections"
     )
 
     # Close the listen socket first to stop accepting new connections
-    :gen_tcp.close(listen_socket)
+    close_socket(state.protocol, listen_socket)
     stop_connectors(state)
 
     # Stop all connection processes
@@ -565,7 +674,7 @@ defmodule Sippet.Transports.TCP do
   # connection processes on shutdown.
   def terminate(reason, %{connections: connections} = state) do
     Logger.debug(
-      "stopping egress-only tcp transport, reason: #{inspect(reason)}, " <>
+      "stopping egress-only #{state.protocol} transport, reason: #{inspect(reason)}, " <>
         "draining #{total_connections(connections)} connections"
     )
 
@@ -653,6 +762,7 @@ defmodule Sippet.Transports.TCP do
           message
           | target: {transport, host, port},
             source_peer: nil,
+            source_peer_name: nil,
             fallback_target: nil
         }
 
@@ -678,9 +788,10 @@ defmodule Sippet.Transports.TCP do
   end
 
   defp route_to_peer(state, peer, {message, _host, _port, _key} = item) do
-    live = state.connections |> Map.get(peer, []) |> Enum.filter(&Process.alive?/1)
-    state = %{state | connections: put_conns(state.connections, peer, live)}
-    pending = Map.get(state.connecting, peer)
+    pool_key = connection_pool_key(state, peer, message)
+    live = state.connections |> Map.get(pool_key, []) |> Enum.filter(&Process.alive?/1)
+    state = %{state | connections: put_conns(state.connections, pool_key, live)}
+    pending = Map.get(state.connecting, pool_key)
 
     cond do
       # Pool for this peer is full, or cannot grow right now: round-robin
@@ -688,11 +799,11 @@ defmodule Sippet.Transports.TCP do
       live != [] and
           (length(live) >= state.conns_per_peer or pending != nil or not can_connect?(state)) ->
         [pid | rest] = live
-        state = %{state | connections: put_conns(state.connections, peer, rest ++ [pid])}
+        state = %{state | connections: put_conns(state.connections, pool_key, rest ++ [pid])}
         {send_on(pid, message), state}
 
       pending != nil ->
-        enqueue(state, peer, pending, item)
+        enqueue(state, pool_key, pending, item)
 
       pool_full?(state) ->
         {{:error, :max_connections}, state}
@@ -701,7 +812,7 @@ defmodule Sippet.Transports.TCP do
         {{:error, :max_pending_connects}, state}
 
       true ->
-        {:queued, start_connect(state, peer, item)}
+        {:queued, start_connect(state, pool_key, item)}
     end
   end
 
@@ -717,10 +828,12 @@ defmodule Sippet.Transports.TCP do
   # Runs the connect in a monitored helper process. The helper hands the socket
   # over to this process and reports `{:tcp_connect_result, helper, peer,
   # result}`; see handle_info/2.
-  defp start_connect(state, {ip, port} = peer, item) do
+  defp start_connect(state, pool_key, {message, _host, _port, _key} = item) do
+    {ip, port} = physical_peer(pool_key)
     parent = self()
     connect_fun = state.connect_fun
-    opts = connect_opts(state)
+    server_name = server_name_from_peer(pool_key) || Map.get(message, :tls_server_name)
+    opts = connection_options(state, server_name)
     timeout = state.connect_timeout
     security_protected = state.security_protected
     family = state.family
@@ -728,18 +841,18 @@ defmodule Sippet.Transports.TCP do
     {pid, ref} =
       spawn_monitor(fn ->
         result =
-          case connect_fun.(ip, port, opts, timeout) do
+          case connect(state, connect_fun, ip, port, opts, timeout) do
             {:ok, socket} ->
               if security_protected do
                 SocketPolicy.apply_xfrm_policy(socket, family, :tcp)
               end
 
-              case :gen_tcp.controlling_process(socket, parent) do
+              case controlling_process(state.protocol, socket, parent) do
                 :ok ->
                   {:ok, socket}
 
                 {:error, reason} ->
-                  :gen_tcp.close(socket)
+                  close_socket(state.protocol, socket)
                   {:error, reason}
               end
 
@@ -747,19 +860,19 @@ defmodule Sippet.Transports.TCP do
               {:error, reason}
           end
 
-        send(parent, {:tcp_connect_result, self(), peer, result})
+        send(parent, {:tcp_connect_result, self(), pool_key, result})
       end)
 
     Logger.debug(
-      "[#{state.sippet}][#{transport_label(state)}] connecting to #{stringify_peer(peer)}/tcp"
+      "[#{state.sippet}][#{transport_label(state)}] connecting to #{stringify_peer(pool_key)}/#{state.protocol}"
     )
 
     pending = %{pid: pid, ref: ref, queue: [item], size: 1}
 
     %{
       state
-      | connecting: Map.put(state.connecting, peer, pending),
-        connectors: Map.put(state.connectors, ref, peer)
+      | connecting: Map.put(state.connecting, pool_key, pending),
+        connectors: Map.put(state.connectors, ref, pool_key)
     }
   end
 
@@ -774,6 +887,38 @@ defmodule Sippet.Transports.TCP do
       SocketPolicy.bind_to_device_opts(state.dev) ++
       SocketPolicy.dscp_opts(state.dscp)
   end
+
+  defp connection_options(%{protocol: :tcp} = state, _server_name), do: connect_opts(state)
+
+  defp connection_options(%{protocol: :tls} = state, server_name) do
+    server_name_options =
+      if is_binary(server_name) and server_name != "" do
+        [{:server_name_indication, String.to_charlist(server_name)}]
+      else
+        [{:server_name_indication, :disable}]
+      end
+
+    state.tls_client_options ++
+      server_name_options ++
+      [
+        :binary,
+        {:active, false},
+        state.family,
+        {:nodelay, true}
+      ] ++
+      local_bind_opts(state) ++
+      SocketPolicy.bind_to_device_opts(state.dev) ++
+      SocketPolicy.dscp_opts(state.dscp)
+  end
+
+  defp connect(%{protocol: :tls}, _connect_fun, ip, port, opts, timeout),
+    do: :ssl.connect(ip, port, opts, timeout)
+
+  defp connect(%{protocol: :tcp}, connect_fun, ip, port, opts, timeout),
+    do: connect_fun.(ip, port, opts, timeout)
+
+  defp controlling_process(:tls, socket, pid), do: :ssl.controlling_process(socket, pid)
+  defp controlling_process(:tcp, socket, pid), do: :gen_tcp.controlling_process(socket, pid)
 
   defp drop_connecting(state, peer, ref) do
     %{
@@ -824,14 +969,14 @@ defmodule Sippet.Transports.TCP do
   # instead of waiting for Timer B/F (requires a non-nil transaction key).
   defp log_result(state, :ok, {host, port}, key) do
     Logger.debug([
-      "[#{state.sippet}][#{transport_label(state)}] sent message to #{stringify_hostport(host, port)}/tcp",
+      "[#{state.sippet}][#{transport_label(state)}] sent message to #{stringify_hostport(host, port)}/#{state.protocol}",
       ", #{inspect(key)}"
     ])
   end
 
   defp log_result(state, :queued, {host, port}, key) do
     Logger.debug([
-      "[#{state.sippet}][#{transport_label(state)}] queued message to #{stringify_hostport(host, port)}/tcp",
+      "[#{state.sippet}][#{transport_label(state)}] queued message to #{stringify_hostport(host, port)}/#{state.protocol}",
       " until connected, #{inspect(key)}"
     ])
   end
@@ -839,13 +984,13 @@ defmodule Sippet.Transports.TCP do
   defp log_result(state, {:forwarded, transport}, {host, port}, key) do
     Logger.debug([
       "[#{state.sippet}][#{transport_label(state)}] request connection closed, response forwarded to ",
-      "#{transport} for #{stringify_hostport(host, port)}/tcp, #{inspect(key)}"
+      "#{transport} for #{stringify_hostport(host, port)}/#{state.protocol}, #{inspect(key)}"
     ])
   end
 
   defp log_result(state, {:error, reason}, {host, port}, key) do
     Logger.log(Sippet.Router.send_error_level(reason), [
-      "[#{state.sippet}][#{transport_label(state)}] failed to send message to #{stringify_hostport(host, port)}/tcp",
+      "[#{state.sippet}][#{transport_label(state)}] failed to send message to #{stringify_hostport(host, port)}/#{state.protocol}",
       ", #{inspect(key)}: #{inspect(reason)}"
     ])
 
@@ -861,7 +1006,12 @@ defmodule Sippet.Transports.TCP do
     with true <- Message.response?(message),
          {ip, port} when not is_nil(ip) <- Map.get(message, :source_peer),
          [pid | _] <-
-           state.connections |> Map.get({ip, port}, []) |> Enum.filter(&Process.alive?/1) do
+           state.connections
+           |> Map.get(
+             connection_pool_key(state, {ip, port}, Map.get(message, :source_peer_name)),
+             []
+           )
+           |> Enum.filter(&Process.alive?/1) do
       {:ok, pid}
     else
       _ -> :none
@@ -906,20 +1056,26 @@ defmodule Sippet.Transports.TCP do
   defp listen_reuseport_opts(true), do: [{:reuseport, true}]
   defp listen_reuseport_opts(_), do: []
 
-  defp start_connection(state, socket, {ip, port} = peer, direction) do
+  defp start_connection(state, socket, peer_key, direction) do
+    peer = physical_peer(peer_key)
+    server_name = server_name_from_peer(peer_key)
+    pool_key = connection_pool_key(state, peer, server_name)
+    socket_module = if state.protocol == :tls, do: :ssl, else: :gen_tcp
+
     keepalive_interval =
       if state.keepalive_enabled, do: state.keepalive_interval, else: 0
 
-    # Bound :gen_tcp.send/2 so a peer that stops reading closes the connection
-    # instead of blocking its Connection (and the transport calling it).
-    _ = :inet.setopts(socket, send_timeout_opts(state.send_timeout))
+    _ = set_socket_send_timeout(socket, socket_module, state.send_timeout)
 
     {:ok, pid} =
       Connection.start_link(
         socket: socket,
+        socket_module: socket_module,
+        protocol: state.protocol,
         sippet: state.sippet,
         transport_name: state.transport_name,
         peer: peer,
+        server_name: server_name,
         idle_timeout: state.idle_timeout,
         abortive_tcp_close: state.abortive_tcp_close,
         hibernate_after: state.hibernate_after,
@@ -927,46 +1083,99 @@ defmodule Sippet.Transports.TCP do
         keepalive_interval: keepalive_interval
       )
 
-    Connection.activate(pid, socket)
+    if socket_module == :ssl do
+      Connection.activate(pid, socket, :ssl)
+    else
+      Connection.activate(pid, socket)
+    end
 
     ref = Process.monitor(pid)
-    key = {ip, port}
-    pids = Map.get(state.connections, key, [])
-    connections = Map.put(state.connections, key, pids ++ [pid])
-    monitors = Map.put(state.monitors, ref, {key, pid})
+    pids = Map.get(state.connections, pool_key, [])
+    connections = Map.put(state.connections, pool_key, pids ++ [pid])
+    monitors = Map.put(state.monitors, ref, {pool_key, pid})
     new_state = %{state | connections: connections, monitors: monitors}
 
     {ip_str, _} = peer
-    Logger.debug("TCP connection established with #{stringify_ip(ip_str)}:#{port}")
 
-    emit_tcp_opened(state, to_string(direction))
+    Logger.debug(
+      "#{String.upcase(to_string(state.protocol))} connection established with #{stringify_ip(ip_str)}:#{elem(peer, 1)}"
+    )
+
+    emit_connection_opened(state, to_string(direction))
 
     {:ok, pid, new_state}
   end
 
   # -- Acceptor --
 
-  defp start_acceptor(listen_socket) do
+  defp start_acceptor(listen_socket, protocol) do
     parent = self()
-    spawn_link(fn -> accept_loop(parent, listen_socket, @min_accept_backoff) end)
+    spawn_link(fn -> accept_loop(parent, listen_socket, protocol, @min_accept_backoff) end)
   end
 
-  defp accept_loop(parent, listen_socket, _backoff) do
-    case :gen_tcp.accept(listen_socket) do
+  defp accept_loop(parent, listen_socket, protocol, backoff) do
+    accept_result =
+      case protocol do
+        :tcp -> :gen_tcp.accept(listen_socket)
+        :tls -> :ssl.transport_accept(listen_socket, 5_000)
+      end
+
+    case accept_result do
       {:ok, client_socket} ->
-        # Transfer ownership to the GenServer so it can delegate to Connection
-        :gen_tcp.controlling_process(client_socket, parent)
-        Kernel.send(parent, {:tcp_accepted, client_socket})
-        accept_loop(parent, listen_socket, @min_accept_backoff)
+        if protocol == :tls do
+          start_tls_handshake(parent, client_socket)
+        else
+          :gen_tcp.controlling_process(client_socket, parent)
+
+          Kernel.send(parent, {:tcp_accepted, client_socket})
+        end
+
+        accept_loop(parent, listen_socket, protocol, @min_accept_backoff)
 
       {:error, :closed} ->
         :ok
 
+      {:error, :timeout} when protocol == :tls ->
+        accept_loop(parent, listen_socket, protocol, @min_accept_backoff)
+
       {:error, reason} ->
-        Logger.warning("TCP accept error: #{inspect(reason)}")
-        Process.sleep(@min_accept_backoff)
-        next_backoff = min(@min_accept_backoff * 2, @max_accept_backoff)
-        accept_loop(parent, listen_socket, next_backoff)
+        Logger.warning("#{String.upcase(to_string(protocol))} accept error: #{inspect(reason)}")
+        Process.sleep(backoff)
+        next_backoff = min(backoff * 2, @max_accept_backoff)
+        accept_loop(parent, listen_socket, protocol, next_backoff)
+    end
+  end
+
+  defp start_tls_handshake(parent, transport_socket) do
+    handshake_pid =
+      spawn_link(fn ->
+        receive do
+          {:handshake, socket} ->
+            case :ssl.handshake(socket, 5_000) do
+              {:ok, ssl_socket} ->
+                case :ssl.controlling_process(ssl_socket, parent) do
+                  :ok ->
+                    send(parent, {:tls_accepted, ssl_socket})
+
+                  {:error, reason} ->
+                    :ssl.close(ssl_socket)
+                    send(parent, {:tls_handshake_error, reason})
+                end
+
+              {:error, reason} ->
+                :ssl.close(socket)
+                send(parent, {:tls_handshake_error, reason})
+            end
+        end
+      end)
+
+    case :ssl.controlling_process(transport_socket, handshake_pid) do
+      :ok ->
+        send(handshake_pid, {:handshake, transport_socket})
+
+      {:error, reason} ->
+        :ssl.close(transport_socket)
+        send(parent, {:tls_handshake_error, reason})
     end
   end
 
@@ -1080,6 +1289,51 @@ defmodule Sippet.Transports.TCP do
   end
 
   defp stringify_peer({ip, port}), do: "#{stringify_ip(ip)}:#{port}"
+
+  defp stringify_peer({ip, port, server_name}),
+    do: "#{stringify_ip(ip)}:#{port} (#{server_name || "no SNI"})"
+
+  defp physical_peer({ip, port, _server_name}), do: {ip, port}
+  defp physical_peer({ip, port}), do: {ip, port}
+
+  defp server_name_from_peer({_ip, _port, server_name}), do: server_name
+  defp server_name_from_peer({_ip, _port}), do: nil
+
+  defp connection_pool_key(%{protocol: :tls}, {ip, port}, %{tls_server_name: server_name}),
+    do: {ip, port, normalize_server_name(server_name)}
+
+  defp connection_pool_key(%{protocol: :tls}, {ip, port}, server_name),
+    do: {ip, port, normalize_server_name(server_name)}
+
+  defp connection_pool_key(_state, peer, _server_name), do: peer
+
+  defp normalize_server_name(server_name) when is_binary(server_name) and server_name != "",
+    do: String.downcase(server_name)
+
+  defp normalize_server_name(_), do: nil
+
+  defp set_socket_send_timeout(_socket, :ssl, :infinity), do: :ok
+
+  defp set_socket_send_timeout(socket, :ssl, timeout),
+    do: :ssl.setopts(socket, send_timeout: timeout)
+
+  defp set_socket_send_timeout(_socket, :gen_tcp, :infinity), do: :ok
+
+  defp set_socket_send_timeout(socket, :gen_tcp, timeout),
+    do: :inet.setopts(socket, send_timeout_opts(timeout))
+
+  defp close_socket(:tls, socket), do: :ssl.close(socket)
+  defp close_socket(:tcp, socket), do: :gen_tcp.close(socket)
+
+  defp emit_connection_opened(%{protocol: :tcp} = state, direction),
+    do: emit_tcp_opened(state, direction)
+
+  defp emit_connection_opened(_state, _direction), do: :ok
+
+  defp emit_connection_closed(%{protocol: :tcp} = state, cause),
+    do: emit_tcp_closed(state, cause)
+
+  defp emit_connection_closed(_state, _cause), do: :ok
 
   defp transport_label(%{sippet: sippet, transport_name: tn}) do
     prefix = Atom.to_string(sippet) <> "_"

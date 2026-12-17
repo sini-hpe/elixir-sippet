@@ -23,6 +23,9 @@ defmodule Sippet.Message do
             target: nil,
             source: nil,
             source_peer: nil,
+            source_peer_name: nil,
+            tls_server_name: nil,
+            secure_route: false,
             fallback_target: nil,
             udp_fallback: nil
 
@@ -149,6 +152,9 @@ defmodule Sippet.Message do
               },
           source: atom | nil,
           source_peer: {:inet.ip_address() | charlist() | binary(), :inet.port_number()} | nil,
+          source_peer_name: String.t() | nil,
+          tls_server_name: String.t() | nil,
+          secure_route: boolean(),
           fallback_target:
             nil
             | {

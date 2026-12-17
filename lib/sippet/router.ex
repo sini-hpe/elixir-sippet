@@ -49,9 +49,10 @@ defmodule Sippet.Router do
          prepared_message <- %{
            prepared_message
            | source: source_transport,
-             source_peer: source_peer(from)
+             source_peer: source_peer(from),
+             source_peer_name: source_peer_name(from)
          },
-         :ok <- Message.validate(prepared_message, from) do
+         :ok <- Message.validate(prepared_message, normalize_from(from)) do
       :telemetry.execute(@event_msg_received, %{byte_size: byte_size(raw)}, %{
         sippet: sippet,
         kind: message_kind(prepared_message),
@@ -67,7 +68,7 @@ defmodule Sippet.Router do
         })
 
         Logger.error(fn ->
-          {protocol, address, port} = from
+          {protocol, address, port} = normalize_from(from)
 
           [
             "discarded message from ",
@@ -78,7 +79,7 @@ defmodule Sippet.Router do
 
         # RFC 3261 §18.3: for malformed requests, SHOULD send 400 Bad Request.
         # For responses, silently discard (already done by not acting).
-        maybe_send_400(sippet, raw, from, source_transport, reason)
+        maybe_send_400(sippet, raw, normalize_from(from), source_transport, reason)
     end
   end
 
@@ -123,8 +124,15 @@ defmodule Sippet.Router do
 
   # Extract the peer {ip, port} from the transport `from` tuple so responses
   # can reuse the connection the request arrived on (RFC 3261 §18.2.2).
+  defp source_peer({_protocol, ip, port, _server_name}), do: {ip, port}
   defp source_peer({_protocol, ip, port}), do: {ip, port}
   defp source_peer(_), do: nil
+
+  defp source_peer_name({:tls, _ip, _port, server_name}), do: server_name
+  defp source_peer_name(_), do: nil
+
+  defp normalize_from({protocol, ip, port, _server_name}), do: {protocol, ip, port}
+  defp normalize_from(from), do: from
 
   defp parse_message(header, body) do
     case Message.parse(header) do
@@ -157,6 +165,9 @@ defmodule Sippet.Router do
 
   defp update_via(%Message{start_line: %RequestLine{}} = request, {:ws, _ip, _from_port}),
     do: request
+
+  defp update_via(request, {protocol, ip, from_port, _server_name}),
+    do: update_via(request, {protocol, ip, from_port})
 
   defp update_via(%Message{start_line: %RequestLine{}} = request, {_protocol, ip, from_port}) do
     request
@@ -626,8 +637,13 @@ defmodule Sippet.Router do
   def parse_and_prepare(sippet, raw, from, source_transport) do
     with {:ok, message} <- parse_message(raw),
          prepared <- update_via(message, from),
-         prepared <- %{prepared | source: source_transport},
-         :ok <- Message.validate(prepared, from) do
+         prepared <-
+           %{
+             prepared
+             | source: source_transport,
+               source_peer_name: source_peer_name(from)
+           },
+         :ok <- Message.validate(prepared, normalize_from(from)) do
       :telemetry.execute(@event_msg_received, %{byte_size: byte_size(raw)}, %{
         sippet: sippet,
         kind: message_kind(prepared),
@@ -643,7 +659,7 @@ defmodule Sippet.Router do
         })
 
         Logger.error(fn ->
-          {protocol, address, port} = from
+          {protocol, address, port} = normalize_from(from)
 
           [
             "discarded message from ",
@@ -653,7 +669,7 @@ defmodule Sippet.Router do
         end)
 
         # RFC 3261 §18.3: for malformed requests, SHOULD send 400 Bad Request.
-        maybe_send_400(sippet, raw, from, source_transport, reason)
+        maybe_send_400(sippet, raw, normalize_from(from), source_transport, reason)
 
         {:error, reason}
     end
