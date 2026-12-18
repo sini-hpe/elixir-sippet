@@ -13,9 +13,12 @@ defmodule Sippet.Transports.TCP.Connection do
   @default_keepalive_interval 0
 
   defstruct socket: nil,
+            socket_module: :gen_tcp,
+            protocol: :tcp,
             sippet: nil,
             transport_name: nil,
             peer: nil,
+            server_name: nil,
             buffer: <<>>,
             parse_state: :idle,
             timer: nil,
@@ -40,6 +43,11 @@ defmodule Sippet.Transports.TCP.Connection do
   """
   def activate(pid, socket) do
     :gen_tcp.controlling_process(socket, pid)
+    GenServer.cast(pid, :activate)
+  end
+
+  def activate(pid, socket, :ssl) do
+    :ssl.controlling_process(socket, pid)
     GenServer.cast(pid, :activate)
   end
 
@@ -68,9 +76,12 @@ defmodule Sippet.Transports.TCP.Connection do
   def init(opts) do
     state = %__MODULE__{
       socket: Keyword.fetch!(opts, :socket),
+      socket_module: Keyword.get(opts, :socket_module, :gen_tcp),
+      protocol: Keyword.get(opts, :protocol, :tcp),
       sippet: Keyword.fetch!(opts, :sippet),
       transport_name: Keyword.fetch!(opts, :transport_name),
       peer: Keyword.fetch!(opts, :peer),
+      server_name: Keyword.get(opts, :server_name),
       idle_timeout: Keyword.get(opts, :idle_timeout, @default_idle_timeout),
       abortive_tcp_close: Keyword.get(opts, :abortive_tcp_close, false),
       message_timeout: Keyword.get(opts, :message_timeout, @default_message_timeout),
@@ -82,7 +93,7 @@ defmodule Sippet.Transports.TCP.Connection do
 
   @impl true
   def handle_cast(:activate, state) do
-    :inet.setopts(state.socket, [{:active, state.active_n}])
+    activate_socket(state)
     {:noreply, state |> set_idle_timer() |> maybe_start_keepalive()}
   end
 
@@ -90,14 +101,22 @@ defmodule Sippet.Transports.TCP.Connection do
     # Abortive close: RST instead of FIN so the socket is freed immediately,
     # even if the peer is unreachable. terminate/2 performs the actual close.
     {ip, port} = state.peer
-    Logger.debug("TCP connection to #{stringify(ip, port)} force-closed (RST)")
 
-    case :inet.setopts(state.socket, [{:linger, {true, 0}}]) do
+    Logger.debug(
+      "#{String.upcase(to_string(state.protocol))} connection to #{stringify(ip, port)} force-closed"
+    )
+
+    case if(state.socket_module == :gen_tcp,
+           do: :inet.setopts(state.socket, [{:linger, {true, 0}}]),
+           else: :ok
+         ) do
       :ok ->
         :ok
 
       {:error, reason} ->
-        Logger.error("TCP abortive close failed for #{stringify(ip, port)}: #{inspect(reason)}")
+        Logger.error(
+          "#{String.upcase(to_string(state.protocol))} abortive close failed for #{stringify(ip, port)}: #{inspect(reason)}"
+        )
     end
 
     {:stop, :normal, state}
@@ -105,7 +124,7 @@ defmodule Sippet.Transports.TCP.Connection do
 
   @impl true
   def handle_call({:send, iodata}, _from, state) do
-    case :gen_tcp.send(state.socket, iodata) do
+    case state.socket_module.send(state.socket, iodata) do
       :ok ->
         {:reply, :ok, set_idle_timer(state)}
 
@@ -120,6 +139,12 @@ defmodule Sippet.Transports.TCP.Connection do
     parse(%{state | buffer: new_buffer})
   end
 
+  def handle_info({:ssl, _socket, data}, state) do
+    activate_socket(state)
+    new_buffer = <<state.buffer::binary, data::binary>>
+    parse(%{state | buffer: new_buffer})
+  end
+
   def handle_info({:tcp_closed, _socket}, state) do
     {:stop, :normal, state}
   end
@@ -129,13 +154,24 @@ defmodule Sippet.Transports.TCP.Connection do
   end
 
   def handle_info({:tcp_passive, _socket}, state) do
-    :inet.setopts(state.socket, [{:active, state.active_n}])
+    activate_socket(state)
+    {:noreply, state}
+  end
+
+  def handle_info({:ssl_closed, _socket}, state), do: {:stop, :normal, state}
+  def handle_info({:ssl_error, _socket, _reason}, state), do: {:stop, :normal, state}
+
+  def handle_info({:ssl_passive, _socket}, state) do
+    activate_socket(state)
     {:noreply, state}
   end
 
   def handle_info(:idle_timeout, state) do
     {ip, port} = state.peer
-    Logger.debug("TCP connection to #{stringify(ip, port)} idle timeout")
+
+    Logger.debug(
+      "#{String.upcase(to_string(state.protocol))} connection to #{stringify(ip, port)} idle timeout"
+    )
 
     if state.abortive_tcp_close do
       handle_cast(:force_close, state)
@@ -146,12 +182,16 @@ defmodule Sippet.Transports.TCP.Connection do
 
   def handle_info(:message_timeout, state) do
     {ip, port} = state.peer
-    Logger.debug("TCP connection to #{stringify(ip, port)} message timeout")
+
+    Logger.debug(
+      "#{String.upcase(to_string(state.protocol))} connection to #{stringify(ip, port)} message timeout"
+    )
+
     {:stop, :normal, state}
   end
 
   def handle_info(:keepalive, state) do
-    case :gen_tcp.send(state.socket, "\r\n\r\n") do
+    case state.socket_module.send(state.socket, "\r\n\r\n") do
       :ok ->
         {:noreply, schedule_keepalive(state)}
 
@@ -161,8 +201,8 @@ defmodule Sippet.Transports.TCP.Connection do
   end
 
   @impl true
-  def terminate(_reason, %{socket: socket}) do
-    :gen_tcp.close(socket)
+  def terminate(_reason, %{socket: socket, socket_module: socket_module}) do
+    socket_module.close(socket)
   end
 
   # -- SIP message parsing from TCP stream --
@@ -175,7 +215,7 @@ defmodule Sippet.Transports.TCP.Connection do
   # Strip CRLF keep-alive pings in idle state
   defp parse(%{buffer: <<"\r\n", rest::binary>>, parse_state: :idle} = state) do
     # Per RFC 5626 §3.5.1, respond with CRLF for keep-alive
-    :gen_tcp.send(state.socket, "\r\n")
+    state.socket_module.send(state.socket, "\r\n")
     parse(%{state | buffer: rest})
   end
 
@@ -233,12 +273,38 @@ defmodule Sippet.Transports.TCP.Connection do
   # "To: tel:5551234") no longer matches, unlike the former unanchored regex.
   defp extract_content_length(header), do: Sippet.Message.Syntax.content_length(header)
 
-  defp deliver_message(header, body, %{sippet: sippet, peer: {ip, port}, transport_name: tname}) do
+  defp deliver_message(
+         header,
+         body,
+         %{
+           sippet: sippet,
+           peer: {ip, port},
+           transport_name: tname,
+           protocol: protocol,
+           server_name: server_name
+         }
+       ) do
     message = header <> body
-    Router.handle_transport_message(sippet, message, {:tcp, ip, port}, tname)
+
+    from =
+      if protocol == :tls,
+        do: {protocol, ip, port, server_name},
+        else: {protocol, ip, port}
+
+    Router.handle_transport_message(sippet, message, from, tname)
   end
 
+  defp activate_socket(%{socket_module: :ssl, socket: socket}),
+    do: :ssl.setopts(socket, active: :once)
+
+  defp activate_socket(%{socket: socket, active_n: active_n}),
+    do: :inet.setopts(socket, active: active_n)
+
   # -- Timer management --
+
+  # An idle timeout of :infinity (or 0) keeps an idle connection open.
+  defp set_idle_timer(%{idle_timeout: timeout} = state) when timeout in [:infinity, 0],
+    do: cancel_timer(state)
 
   defp set_idle_timer(state) do
     cancel_timer(state)

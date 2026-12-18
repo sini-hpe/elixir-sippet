@@ -30,7 +30,7 @@ defmodule Sippet.Mixfile do
 
   def application do
     [
-      extra_applications: [:logger, :crypto]
+      extra_applications: [:logger, :crypto, :ssl]
     ]
   end
 
