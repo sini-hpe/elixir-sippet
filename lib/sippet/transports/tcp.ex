@@ -13,7 +13,8 @@ defmodule Sippet.Transports.TCP do
 
   ## Options
 
-    * `:idle_timeout` – per-connection idle timeout in ms (default 120 000)
+    * `:idle_timeout` – per-connection idle timeout in ms (default 120 000);
+      `:infinity` (or 0) keeps idle connections open
     * `:abortive_tcp_close` – close idle connections with RST rather than FIN
       to avoid local TIME_WAIT (default false); may discard outstanding data
     * `:hibernate_after` – time in ms a connection process may stay idle before

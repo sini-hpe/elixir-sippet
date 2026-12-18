@@ -152,7 +152,7 @@ defmodule Sippet.Transports.TLSTest do
     %{message | tls_server_name: server_name}
   end
 
-  defp start_server(sippet, port, certfile, keyfile) do
+  defp start_server(sippet, port, certfile, keyfile, extra \\ []) do
     start_supervised!(%{
       id: :tls_server,
       start:
@@ -163,6 +163,7 @@ defmodule Sippet.Transports.TLSTest do
              address: {"127.0.0.1", :inet},
              port: port,
              transport_name: :tls_server,
+             idle_timeout: Keyword.get(extra, :idle_timeout, 120_000),
              tls_server_options: [
                certfile: String.to_charlist(certfile),
                keyfile: String.to_charlist(keyfile),
@@ -174,7 +175,7 @@ defmodule Sippet.Transports.TLSTest do
     })
   end
 
-  defp start_client(sippet, ca_certfile) do
+  defp start_client(sippet, ca_certfile, extra \\ []) do
     start_supervised!(%{
       id: :tls_client,
       start:
@@ -185,6 +186,7 @@ defmodule Sippet.Transports.TLSTest do
              address: {"127.0.0.1", :inet},
              transport_name: :tls_client,
              egress_only: true,
+             idle_timeout: Keyword.get(extra, :idle_timeout, 120_000),
              tls_client_options: [
                verify: :verify_peer,
                cacertfile: String.to_charlist(ca_certfile),
@@ -228,6 +230,25 @@ defmodule Sippet.Transports.TLSTest do
     assert_receive {:transport_error, :wrong_hostname, _reason}, 3_000
     refute_receive {:received, _raw, _from, _transport}, 100
     assert Sippet.Transports.TCP.connection_count(client) == 1
+  end
+
+  for {timeout, open} <- [{150, 0}, {:infinity, 1}, {0, 1}] do
+    test "an idle connection with idle_timeout #{inspect(timeout)} stays open: #{open == 1}", %{
+      sippet: sippet,
+      certfile: certfile,
+      keyfile: keyfile,
+      ca_certfile: ca_certfile
+    } do
+      port = free_port()
+      start_server(sippet, port, certfile, keyfile, idle_timeout: unquote(timeout))
+      client = start_client(sippet, ca_certfile, idle_timeout: unquote(timeout))
+
+      :ok = GenServer.call(client, {:send_message, request("localhost"), "127.0.0.1", port, nil})
+      assert_receive {:received, _raw, _from, :tls_server}, 3_000
+
+      Process.sleep(500)
+      assert Sippet.Transports.TCP.connection_count(client) == unquote(open)
+    end
   end
 
   test "an IP-literal peer is verified against the certificate IP addresses", %{

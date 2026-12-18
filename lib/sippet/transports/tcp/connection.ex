@@ -302,6 +302,10 @@ defmodule Sippet.Transports.TCP.Connection do
 
   # -- Timer management --
 
+  # An idle timeout of :infinity (or 0) keeps an idle connection open.
+  defp set_idle_timer(%{idle_timeout: timeout} = state) when timeout in [:infinity, 0],
+    do: cancel_timer(state)
+
   defp set_idle_timer(state) do
     cancel_timer(state)
     ref = Process.send_after(self(), :idle_timeout, state.idle_timeout)
